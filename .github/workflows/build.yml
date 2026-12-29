@@ -1,9 +1,9 @@
-name: Build on Test
+name: Build on Main
 
 on:
   push:
     branches:
-      - test
+      - main
   workflow_dispatch:
 
 jobs:

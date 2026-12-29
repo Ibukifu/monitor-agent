@@ -1,14 +1,20 @@
-name: Build on Main
+
+name: Build Binaries
 
 on:
   push:
     branches:
       - main
+      - test
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     strategy:
       fail-fast: false
       matrix:
@@ -42,10 +48,15 @@ jobs:
           if [ "${{ matrix.goos }}" = "windows" ]; then
             BINARY_NAME="${BINARY_NAME}.exe"
           fi
-          go build -trimpath -ldflags="-s -w -X monitor-agent/update.CurrentVersion=${VERSION}" -o "${BINARY_NAME}" .
+
+          go build -trimpath \
+            -ldflags="-s -w -X monitor-agent/update.CurrentVersion=${VERSION}" \
+            -o "${BINARY_NAME}" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: monitor-agent-${{ matrix.goos }}-${{ matrix.goarch }}
           path: monitor-agent-${{ matrix.goos }}-${{ matrix.goarch }}*
+          if-no-files-found: error
+          retention-days: 7

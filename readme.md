@@ -5,7 +5,7 @@ VPS 监控节点数据采集 Agent。
 ## 安装
 
 ```bash
-curl -fsSL https://github.com/QiuXiaoye1112/monitor-agent/releases/download/v1.0.0/monitor-agent-linux-amd64 -o /usr/local/bin/monitor-agent
+curl -fsSL https://github.com/Ibukifu/monitor-agent/releases/download/v1.0.1/monitor-agent-linux-amd64 -o /usr/local/bin/monitor-agent
 chmod +x /usr/local/bin/monitor-agent
 /usr/local/bin/monitor-agent -e http://<中心主机IP>:25774 -t <Token> -i 1
 ```

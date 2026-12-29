@@ -597,6 +597,27 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			return false
 		}
 		return true
+	case v2.MethodAgentTelegramSend:
+		var p v2.TelegramSendParams
+		if err := v2.BindParams(params, &p); err != nil || p.OperationID == "" {
+			log.Printf("bad v2 telegram send params: %v", err)
+			return false
+		}
+		go func(op v2.TelegramSendParams) {
+			res := v2.TelegramSendResultParams{
+				OperationID: op.OperationID,
+				Success:     true,
+			}
+			if err := sendTelegramViaHTTP(op.BotToken, op.ChatID, op.Text); err != nil {
+				res.Success = false
+				res.Error = err.Error()
+			}
+			payload := v2.NewNotification(v2.MethodAgentTelegramSendResult, res)
+			if conn != nil {
+				_ = conn.WriteMessage(websocket.TextMessage, payload)
+			}
+		}(p)
+		return true
 	case v2.MethodAgentMessage, v2.MethodAgentEvent:
 		log.Printf("received v2 %s: %+v", method, params)
 		return true

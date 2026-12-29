@@ -1,9 +1,10 @@
-name: Build on Main
+name: Build on Test
 
 on:
   push:
     branches:
-      - main
+      - test
+  workflow_dispatch:
 
 jobs:
   build:
@@ -11,6 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        goos: [windows, linux, darwin, freebsd]
+        goarch: [amd64, arm64, 386, arm]
         exclude:
           - goos: windows
             goarch: arm
@@ -18,8 +21,6 @@ jobs:
             goarch: 386
           - goos: darwin
             goarch: arm
-        goos: [windows, linux, darwin, freebsd]
-        goarch: [amd64, arm64, 386, arm]
 
     steps:
       - name: Checkout code
@@ -28,7 +29,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: go.mod
 
       - name: Build binary
         env:
@@ -37,14 +38,14 @@ jobs:
           CGO_ENABLED: 0
           VERSION: ${{ github.sha }}
         run: |
-          BINARY_NAME=komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          BINARY_NAME="monitor-agent-${{ matrix.goos }}-${{ matrix.goarch }}"
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            BINARY_NAME=${BINARY_NAME}.exe
+            BINARY_NAME="${BINARY_NAME}.exe"
           fi
-          go build -trimpath -ldflags="-X monitor-agent/update.CurrentVersion=${VERSION}" -o $BINARY_NAME
+          go build -trimpath -ldflags="-s -w -X monitor-agent/update.CurrentVersion=${VERSION}" -o "${BINARY_NAME}" .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}*
+          name: monitor-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: monitor-agent-${{ matrix.goos }}-${{ matrix.goarch }}*

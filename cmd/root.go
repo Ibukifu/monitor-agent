@@ -105,12 +105,21 @@ var RootCmd = &cobra.Command{
 			log.Printf("Using system default DNS resolver")
 		}
 
+		// 忽略不安全的证书（须在自动发现请求之前生效）
+		if flags.IgnoreUnsafeCert {
+			http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		}
+
 		// Auto discovery
 		if flags.AutoDiscoveryKey != "" {
+			if strings.TrimSpace(flags.Endpoint) == "" {
+				return fmt.Errorf("auto-discovery requires --endpoint (-e) to be set")
+			}
 			err := handleAutoDiscovery()
 			if err != nil {
 				return fmt.Errorf("auto-discovery failed: %w", err)
 			}
+			server.SetAuthFailureHandler(reRegisterWithAutoDiscovery)
 		}
 		diskList, err := monitoring.DiskList()
 		if err != nil {
@@ -122,11 +131,6 @@ var RootCmd = &cobra.Command{
 			log.Println("Failed to get interface list:", err)
 		}
 		log.Println("Monitoring Interfaces:", interfaceList)
-
-		// 忽略不安全的证书
-		if flags.IgnoreUnsafeCert {
-			http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-		}
 		go server.MonitorBasicInfoChanges()
 		if err := server.InitializeDurableTasks(); err != nil {
 			log.Printf("Durable remote task storage is unavailable; exec events will not be acknowledged: %v", err)

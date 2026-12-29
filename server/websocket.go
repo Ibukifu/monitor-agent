@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -28,7 +29,25 @@ var (
 	v2SeenEvents            = make(map[string]struct{})
 	v2SeenOrder             []string
 	trafficReportBoundaryMu sync.Mutex
+	authFailureHandlerMu    sync.RWMutex
+	authFailureHandler      func(statusCode int) bool
 )
+
+// SetAuthFailureHandler registers a callback invoked when the WebSocket
+// handshake fails with HTTP 401 or 403. Returning true triggers an immediate retry.
+func SetAuthFailureHandler(handler func(statusCode int) bool) {
+	authFailureHandlerMu.Lock()
+	authFailureHandler = handler
+	authFailureHandlerMu.Unlock()
+}
+
+func isAuthStatusError(err error) (int, bool) {
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden) {
+		return statusErr.StatusCode, true
+	}
+	return 0, false
+}
 
 const (
 	maxRememberedV2Events     = 1024
@@ -258,6 +277,15 @@ func EstablishWebSocketConnection() {
 					newConn, connectErr = connectWebSocket(websocketEndpoint)
 				}
 				if connectErr != nil {
+					if statusCode, ok := isAuthStatusError(connectErr); ok {
+						authFailureHandlerMu.RLock()
+						handler := authFailureHandler
+						authFailureHandlerMu.RUnlock()
+						if handler != nil && handler(statusCode) {
+							resetHeartbeatTimer(0)
+							continue
+						}
+					}
 					if !missRecorded {
 						recordHeartbeatMiss(connectErr.Error())
 					}

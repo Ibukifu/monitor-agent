@@ -10,21 +10,37 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"monitor-agent/dnsresolver"
 	"monitor-agent/utils"
 )
 
+const (
+	autoDiscoveryMaxRetries     = 3
+	autoDiscoveryRetryBaseDelay = 2 * time.Second
+	autoDiscoveryReRegCooldown  = 60 * time.Second
+)
+
+var (
+	autoDiscoveryMu       sync.Mutex
+	lastAutoDiscoveryTime time.Time
+)
+
 // AutoDiscoveryConfig 自动发现配置结构体
 type AutoDiscoveryConfig struct {
-	UUID  string `json:"uuid"`
-	Token string `json:"token"`
+	UUID     string `json:"uuid"`
+	Token    string `json:"token"`
+	Endpoint string `json:"endpoint,omitempty"`
 }
 
 // RegisterRequest 注册请求结构体
 type RegisterRequest struct {
-	Key string `json:"key"`
+	Key       string `json:"key"`
+	Name      string `json:"name,omitempty"`
+	MachineID string `json:"machine_id,omitempty"`
 }
 
 // RegisterResponse 注册响应结构体
@@ -32,9 +48,39 @@ type RegisterResponse struct {
 	Status  string `json:"status"`
 	Message string `json:"message"`
 	Data    struct {
-		UUID  string `json:"uuid"`
-		Token string `json:"token"`
+		UUID   string `json:"uuid"`
+		Token  string `json:"token"`
+		Reused bool   `json:"reused,omitempty"`
 	} `json:"data"`
+}
+
+func normalizeEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(endpoint)
+	endpoint = strings.TrimRight(endpoint, "/")
+	if converted, err := utils.ConvertIDNToASCII(endpoint); err == nil {
+		return converted
+	} else {
+		log.Printf("Warning: Failed to convert IDN to ASCII: %v", err)
+		return endpoint
+	}
+}
+
+func getMachineID() string {
+	candidates := []string{
+		"/etc/machine-id",
+		"/var/lib/dbus/machine-id",
+	}
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		id := strings.TrimSpace(string(data))
+		if id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // getAutoDiscoveryFilePath 获取自动发现配置文件路径
@@ -83,8 +129,8 @@ func saveAutoDiscoveryConfig(config *AutoDiscoveryConfig) error {
 		return fmt.Errorf("failed to marshal auto-discovery config: %v", err)
 	}
 
-	// 写入文件
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	// 使用 0600 权限写入文件，防止同机其他用户读取 token
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write auto-discovery config: %v", err)
 	}
 
@@ -92,95 +138,138 @@ func saveAutoDiscoveryConfig(config *AutoDiscoveryConfig) error {
 	return nil
 }
 
-// registerWithAutoDiscovery 使用自动发现key注册
+// registerWithAutoDiscovery 使用自动发现key注册（带重试）
 func registerWithAutoDiscovery() error {
-	// 构造注册请求
-	requestData := RegisterRequest{
-		Key: flags.AutoDiscoveryKey,
+	autoDiscoveryMu.Lock()
+	defer autoDiscoveryMu.Unlock()
+
+	endpoint := normalizeEndpoint(flags.Endpoint)
+	if endpoint == "" {
+		return fmt.Errorf("auto-discovery endpoint is empty")
 	}
 
 	hostname, _ := os.Hostname()
+	machineID := getMachineID()
+
+	requestData := RegisterRequest{
+		Key:       strings.TrimSpace(flags.AutoDiscoveryKey),
+		Name:      hostname,
+		MachineID: machineID,
+	}
 
 	jsonData, err := json.Marshal(requestData)
 	if err != nil {
 		return fmt.Errorf("failed to marshal register request: %v", err)
 	}
 
-	// 构造请求URL
-	endpoint := flags.Endpoint
-	if len(endpoint) > 0 && endpoint[len(endpoint)-1] == '/' {
-		endpoint = endpoint[:len(endpoint)-1]
-	}
-
-	// 转换中文域名为 ASCII 兼容编码
-	endpoint, err = utils.ConvertIDNToASCII(endpoint)
-	if err != nil {
-		log.Printf("Warning: Failed to convert IDN to ASCII: %v", err)
-		// 继续使用原始 endpoint，可能在某些情况下仍能工作
-	}
-
 	registerURL := fmt.Sprintf("%s/api/clients/register?name=%s", endpoint, url.QueryEscape(hostname))
-
-	// 创建HTTP请求
-	req, err := http.NewRequest("POST", registerURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return fmt.Errorf("failed to create register request: %v", err)
-	}
-
-	// 设置请求头
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", flags.AutoDiscoveryKey))
-
-	// 添加Cloudflare Access头部
-	if flags.CFAccessClientID != "" && flags.CFAccessClientSecret != "" {
-		req.Header.Set("CF-Access-Client-Id", flags.CFAccessClientID)
-		req.Header.Set("CF-Access-Client-Secret", flags.CFAccessClientSecret)
-	}
-
-	// 发送请求
 	client := dnsresolver.GetHTTPClientWithPreference(30*time.Second, flags.PreferIPVersion)
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send register request: %v", err)
+
+	var lastErr error
+	for attempt := 1; attempt <= autoDiscoveryMaxRetries; attempt++ {
+		if attempt > 1 {
+			delay := autoDiscoveryRetryBaseDelay * time.Duration(1<<(attempt-2))
+			log.Printf("Retrying auto-discovery registration (%d/%d) in %s...", attempt, autoDiscoveryMaxRetries, delay)
+			time.Sleep(delay)
+		}
+
+		req, err := http.NewRequest("POST", registerURL, bytes.NewBuffer(jsonData))
+		if err != nil {
+			lastErr = fmt.Errorf("failed to create register request: %v", err)
+			continue
+		}
+
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", strings.TrimSpace(flags.AutoDiscoveryKey)))
+
+		if flags.CFAccessClientID != "" && flags.CFAccessClientSecret != "" {
+			req.Header.Set("CF-Access-Client-Id", flags.CFAccessClientID)
+			req.Header.Set("CF-Access-Client-Secret", flags.CFAccessClientSecret)
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("failed to send register request: %v", err)
+			continue
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("failed to read register response: %v", readErr)
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, string(body))
+			// 403 说明密钥错误，无需无意义重试
+			if resp.StatusCode == http.StatusForbidden {
+				return lastErr
+			}
+			continue
+		}
+
+		var registerResp RegisterResponse
+		if err := json.Unmarshal(body, &registerResp); err != nil {
+			lastErr = fmt.Errorf("failed to parse register response: %v", err)
+			continue
+		}
+
+		if registerResp.Status != "success" {
+			return fmt.Errorf("register request failed: %s", registerResp.Message)
+		}
+		if registerResp.Data.UUID == "" || registerResp.Data.Token == "" {
+			return fmt.Errorf("register response missing uuid or token")
+		}
+
+		config := &AutoDiscoveryConfig{
+			UUID:     registerResp.Data.UUID,
+			Token:    registerResp.Data.Token,
+			Endpoint: endpoint,
+		}
+
+		if err := saveAutoDiscoveryConfig(config); err != nil {
+			return fmt.Errorf("failed to save auto-discovery config: %v", err)
+		}
+
+		flags.Token = registerResp.Data.Token
+		lastAutoDiscoveryTime = time.Now()
+		if registerResp.Data.Reused {
+			log.Printf("Reused existing auto-discovery client. UUID: %s", registerResp.Data.UUID)
+		} else {
+			log.Printf("Successfully registered with auto-discovery. UUID: %s", registerResp.Data.UUID)
+		}
+		return nil
 	}
-	defer resp.Body.Close()
 
-	// 检查响应状态
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("register request failed with status %d: %s", resp.StatusCode, string(body))
+	return lastErr
+}
+
+// reRegisterWithAutoDiscovery 在收到 401/403 鉴权失败时限频重新注册
+func reRegisterWithAutoDiscovery(statusCode int) bool {
+	if strings.TrimSpace(flags.AutoDiscoveryKey) == "" || strings.TrimSpace(flags.Endpoint) == "" {
+		return false
 	}
-
-	// 解析响应
-	var registerResp RegisterResponse
-	if err := json.NewDecoder(resp.Body).Decode(&registerResp); err != nil {
-		return fmt.Errorf("failed to parse register response: %v", err)
+	autoDiscoveryMu.Lock()
+	if !lastAutoDiscoveryTime.IsZero() && time.Since(lastAutoDiscoveryTime) < autoDiscoveryReRegCooldown {
+		autoDiscoveryMu.Unlock()
+		return false
 	}
+	lastAutoDiscoveryTime = time.Now()
+	autoDiscoveryMu.Unlock()
 
-	// 检查响应状态
-	if registerResp.Status != "success" {
-		return fmt.Errorf("register request failed: %s", registerResp.Message)
+	log.Printf("WebSocket auth failed with HTTP %d; attempting auto-discovery re-registration...", statusCode)
+	if err := registerWithAutoDiscovery(); err != nil {
+		log.Printf("Auto-discovery re-registration failed: %v", err)
+		return false
 	}
-
-	// 保存配置
-	config := &AutoDiscoveryConfig{
-		UUID:  registerResp.Data.UUID,
-		Token: registerResp.Data.Token,
-	}
-
-	if err := saveAutoDiscoveryConfig(config); err != nil {
-		return fmt.Errorf("failed to save auto-discovery config: %v", err)
-	}
-
-	// 设置token
-	flags.Token = registerResp.Data.Token
-	log.Printf("Successfully registered with auto-discovery. UUID: %s", registerResp.Data.UUID)
-
-	return nil
+	return true
 }
 
 // handleAutoDiscovery 处理自动发现逻辑
 func handleAutoDiscovery() error {
+	endpoint := normalizeEndpoint(flags.Endpoint)
+
 	// 尝试加载现有配置
 	config, err := loadAutoDiscoveryConfig()
 	if err != nil {
@@ -188,14 +277,17 @@ func handleAutoDiscovery() error {
 		// 继续尝试注册
 	}
 
-	if config != nil {
-		// 配置文件存在，使用现有token
-		flags.Token = config.Token
-		log.Printf("Using existing auto-discovery token for UUID: %s", config.UUID)
-		return nil
+	if config != nil && strings.TrimSpace(config.Token) != "" && strings.TrimSpace(config.UUID) != "" {
+		// 若记录了 endpoint 且与当前配置不一致，重新向新中心服务器注册
+		if config.Endpoint == "" || normalizeEndpoint(config.Endpoint) == endpoint {
+			flags.Token = config.Token
+			log.Printf("Using existing auto-discovery token for UUID: %s", config.UUID)
+			return nil
+		}
+		log.Printf("Auto-discovery endpoint changed (%s -> %s), re-registering...", config.Endpoint, endpoint)
 	}
 
-	// 配置文件不存在，进行注册
-	log.Println("Auto-discovery config not found, registering with server...")
+	// 配置文件不存在、损坏或中心地址变更，进行注册
+	log.Println("Auto-discovery config not found or invalid, registering with server...")
 	return registerWithAutoDiscovery()
 }
